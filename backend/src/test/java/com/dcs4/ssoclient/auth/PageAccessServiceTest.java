@@ -9,11 +9,18 @@ import com.dcs4.ssoclient.sso.SsoModels.StoredToken;
 import com.dcs4.ssoclient.sso.SsoModels.TokenData;
 import com.dcs4.ssoclient.sso.SsoModels.UserInfo;
 import java.net.URI;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import javax.servlet.http.HttpSession;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.NullAndEmptySource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.InOrder;
 import org.springframework.http.HttpStatus;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.mock.web.MockHttpSession;
@@ -26,6 +33,8 @@ import static org.mockito.Mockito.*;
 
 /** 等价整理回归：固定回调、服务端状态、实时校验、刷新成对替换及失败关闭。 */
 class PageAccessServiceTest {
+  private static final String USER_ATTRIBUTE = PageAccessService.class.getName() + ".user";
+  private static final String LOCAL_USER_ID_ATTRIBUTE = PageAccessService.class.getName() + ".localUserId";
   private SsoGateway gateway;
   private SsoConfig config;
   private LoginStateStore states;
@@ -42,7 +51,8 @@ class PageAccessServiceTest {
     when(config.tokenKey(anyString())).thenAnswer(invocation -> invocation.getArgument(0));
     states = new LoginStateStore();
     tokens = new PageTokenStore();
-    access = new PageAccessService(config, gateway, states, tokens, localUserId -> "108".equals(localUserId));
+    access = new PageAccessService(config, gateway, states, tokens, new SessionLocks(),
+        localUserId -> "108".equals(localUserId));
     page = new PageCatalog().requireByCode("B_PAGE_01");
   }
 
@@ -66,6 +76,7 @@ class PageAccessServiceTest {
   void cachedTokenIsCheckedOnEveryPageRequest() {
     MockHttpServletRequest request = new MockHttpServletRequest();
     tokens.put(request.getSession(), page.getCode(), new StoredToken(token("old", "refresh-old"), System.currentTimeMillis() / 1000L));
+    signIn(request.getSession(), "user-1");
     when(gateway.checkAccessToken("old", page.getCode())).thenReturn(active("user-1"));
 
     assertTrue(access.enter(request, page).isAllowed());
@@ -115,6 +126,7 @@ class PageAccessServiceTest {
   void expiredAccessUsesRefreshOnceAndReplacesBothTokens() {
     MockHttpServletRequest request = new MockHttpServletRequest();
     tokens.put(request.getSession(), page.getCode(), new StoredToken(token("old", "refresh-old"), System.currentTimeMillis() / 1000L));
+    signIn(request.getSession(), "user-1");
     when(gateway.checkAccessToken("old", page.getCode())).thenReturn(new ActiveTokenData());
     when(gateway.refresh("refresh-old")).thenReturn(token("new", "refresh-new"));
     when(gateway.checkAccessToken("new", page.getCode())).thenReturn(active("user-1"));
@@ -125,6 +137,394 @@ class PageAccessServiceTest {
     assertEquals("refresh-new", replacement.getRefreshToken());
     verify(gateway, times(1)).refresh("refresh-old");
     verify(gateway).checkAccessToken("new", page.getCode());
+  }
+
+  /** 同一会话并发请求同时发现令牌失效时，只允许一个线程刷新，其他线程复用新令牌。 */
+  @Test
+  void concurrentExpiredRequestsRefreshOnlyOnceAndBothSucceed() throws Exception {
+    MockHttpSession session = new MockHttpSession();
+    MockHttpServletRequest firstRequest = new MockHttpServletRequest();
+    firstRequest.setSession(session);
+    MockHttpServletRequest secondRequest = new MockHttpServletRequest();
+    secondRequest.setSession(session);
+    StoredToken old = new StoredToken(token("old", "refresh-old"), System.currentTimeMillis() / 1000L);
+    tokens.put(session, page.getCode(), old);
+    signIn(session, "user-1");
+
+    // 两个线程都先各自完成一次快路径校验（返回失效），再同时去抢刷新锁
+    CountDownLatch bothChecked = new CountDownLatch(2);
+    when(gateway.checkAccessToken("old", page.getCode())).thenAnswer(invocation -> {
+      bothChecked.countDown();
+      return new ActiveTokenData();
+    });
+    // 第一个拿到刷新锁的线程卡在 /token 上，模拟刷新期间的耗时
+    CountDownLatch refreshStarted = new CountDownLatch(1);
+    CountDownLatch allowRefreshFinish = new CountDownLatch(1);
+    when(gateway.refresh("refresh-old")).thenAnswer(invocation -> {
+      refreshStarted.countDown();
+      allowRefreshFinish.await(5, TimeUnit.SECONDS);
+      return token("new", "refresh-new");
+    });
+    when(gateway.checkAccessToken("new", page.getCode())).thenReturn(active("user-1"));
+
+    ExecutorService pool = Executors.newFixedThreadPool(2);
+    try {
+      Future<PageAccessService.AccessResult> first = pool.submit(() -> access.enter(firstRequest, page));
+      assertTrue(refreshStarted.await(5, TimeUnit.SECONDS));
+      Future<PageAccessService.AccessResult> second = pool.submit(() -> access.enter(secondRequest, page));
+      assertTrue(bothChecked.await(5, TimeUnit.SECONDS));
+      allowRefreshFinish.countDown();
+
+      assertTrue(first.get(5, TimeUnit.SECONDS).isAllowed());
+      assertTrue(second.get(5, TimeUnit.SECONDS).isAllowed());
+    } finally {
+      pool.shutdownNow();
+    }
+
+    // 一次性 refresh_token 只被消费一次，两个请求都拿到同一对新令牌
+    verify(gateway, times(1)).refresh("refresh-old");
+    StoredToken replacement = tokens.get(session, page.getCode());
+    assertEquals("new", replacement.getAccessToken());
+    assertEquals("refresh-new", replacement.getRefreshToken());
+  }
+
+  /** 回调 changeSessionId() 期间并发刷新：锁跟着会话走，同一个 refresh_token 只能被消费一次。 */
+  @Test
+  void refreshStillSingleFlightWhenSessionIdChanges() throws Exception {
+    MockHttpSession session = new MockHttpSession();
+    MockHttpServletRequest firstRequest = new MockHttpServletRequest();
+    firstRequest.setSession(session);
+    MockHttpServletRequest secondRequest = new MockHttpServletRequest();
+    secondRequest.setSession(session);
+    String oldSessionId = session.getId();
+    StoredToken old = new StoredToken(token("old", "refresh-old"), System.currentTimeMillis() / 1000L);
+    tokens.put(session, page.getCode(), old);
+    signIn(session, "user-1");
+
+    CountDownLatch bothChecked = new CountDownLatch(2);
+    when(gateway.checkAccessToken("old", page.getCode())).thenAnswer(invocation -> {
+      bothChecked.countDown();
+      return new ActiveTokenData();
+    });
+    CountDownLatch refreshStarted = new CountDownLatch(1);
+    CountDownLatch allowRefreshFinish = new CountDownLatch(1);
+    when(gateway.refresh("refresh-old")).thenAnswer(invocation -> {
+      refreshStarted.countDown();
+      allowRefreshFinish.await(5, TimeUnit.SECONDS);
+      return token("new", "refresh-new");
+    });
+    when(gateway.checkAccessToken("new", page.getCode())).thenReturn(active("user-1"));
+
+    ExecutorService pool = Executors.newFixedThreadPool(2);
+    try {
+      Future<PageAccessService.AccessResult> first = pool.submit(() -> access.enter(firstRequest, page));
+      assertTrue(refreshStarted.await(5, TimeUnit.SECONDS));
+      // 模拟并发回调执行 changeSessionId()：会话编号变了，锁必须还是同一把
+      secondRequest.changeSessionId();
+      assertNotEquals(oldSessionId, session.getId());
+      Future<PageAccessService.AccessResult> second = pool.submit(() -> access.enter(secondRequest, page));
+      assertTrue(bothChecked.await(5, TimeUnit.SECONDS));
+      allowRefreshFinish.countDown();
+
+      assertTrue(first.get(5, TimeUnit.SECONDS).isAllowed());
+      assertTrue(second.get(5, TimeUnit.SECONDS).isAllowed());
+    } finally {
+      pool.shutdownNow();
+    }
+
+    verify(gateway, times(1)).refresh("refresh-old");
+    assertEquals("new", tokens.get(session, page.getCode()).getAccessToken());
+  }
+
+  /** 校验期间换了账号：原请求必须终止，不能以新账号身份继续执行，也不能清掉新账号的授权。 */
+  @Test
+  void requestInFlightDoesNotContinueAsNewAccountAfterSwitch() throws Exception {
+    MockHttpSession session = new MockHttpSession();
+    MockHttpServletRequest request = new MockHttpServletRequest();
+    request.setSession(session);
+    StoredToken first = new StoredToken(token("access-1", "refresh-1"), System.currentTimeMillis() / 1000L);
+    tokens.put(session, page.getCode(), first);
+    signIn(session, "user-1");
+
+    CountDownLatch checkStarted = new CountDownLatch(1);
+    CountDownLatch allowCheckFinish = new CountDownLatch(1);
+    when(gateway.checkAccessToken("access-1", page.getCode())).thenAnswer(invocation -> {
+      checkStarted.countDown();
+      allowCheckFinish.await(5, TimeUnit.SECONDS);
+      return active("user-1");
+    });
+    when(gateway.authorizeUrl(anyString(), eq(page.getCode())))
+        .thenReturn("http://sso.example.test/authorize");
+
+    ExecutorService pool = Executors.newSingleThreadExecutor();
+    try {
+      Future<PageAccessService.AccessResult> inFlight = pool.submit(() -> access.enter(request, page));
+      assertTrue(checkStarted.await(5, TimeUnit.SECONDS));
+      // 另一个标签页完成 user-2 登录：会话身份与令牌都换成 user-2
+      TokenData secondData = token("access-2", "refresh-2");
+      secondData.setOpenid("user-2");
+      tokens.put(session, page.getCode(), new StoredToken(secondData, System.currentTimeMillis() / 1000L));
+      signIn(session, "user-2");
+      allowCheckFinish.countDown();
+
+      PageAccessService.AccessResult decision = inFlight.get(5, TimeUnit.SECONDS);
+      assertFalse(decision.isAllowed());
+      assertEquals(URI.create("http://sso.example.test/authorize"), decision.getRedirect());
+    } finally {
+      pool.shutdownNow();
+    }
+    verify(gateway, never()).refresh(anyString());
+    assertEquals("access-2", tokens.get(session, page.getCode()).getAccessToken());
+    assertEquals("user-2", access.currentUser(session).getId());
+  }
+
+  /**
+   * 旧请求检查本地账号时，另一个标签页已用新本地账号登录：
+   * 旧请求可以失败，但只能拒绝自己，不能把新账号刚建立的授权和身份清掉。
+   */
+  @Test
+  void disabledLocalAccountCheckDoesNotClearNewlyEstablishedLogin() throws Exception {
+    when(config.isPageControlled()).thenReturn(false);
+    when(config.isExternalAccountRequired()).thenReturn(true);
+    when(config.tokenKey(anyString())).thenReturn("__SSO_ONLY__");
+    CountDownLatch checkingOld = new CountDownLatch(1);
+    CountDownLatch allowCheckFinish = new CountDownLatch(1);
+    LocalAccountDirectory directory = id -> {
+      if ("108".equals(id)) {
+        checkingOld.countDown();
+        try {
+          allowCheckFinish.await(5, TimeUnit.SECONDS);
+        } catch (InterruptedException interrupted) {
+          Thread.currentThread().interrupt();
+        }
+        return false;                       // 108 已停用
+      }
+      return "208".equals(id);
+    };
+    PageAccessService boundAccess = new PageAccessService(
+        config, gateway, states, tokens, new SessionLocks(), directory);
+    MockHttpSession session = new MockHttpSession();
+    MockHttpServletRequest request = new MockHttpServletRequest();
+    request.setSession(session);
+    TokenData first = token("access-1", "refresh-1");
+    first.setPageCode(null);
+    tokens.put(session, "__SSO_ONLY__", new StoredToken(first, System.currentTimeMillis() / 1000L));
+    signIn(session, "user-1");
+    session.setAttribute(LOCAL_USER_ID_ATTRIBUTE, "108");
+    when(gateway.authorizeUrl(anyString(), eq(page.getCode())))
+        .thenReturn("http://sso.example.test/authorize");
+
+    ExecutorService pool = Executors.newSingleThreadExecutor();
+    try {
+      Future<PageAccessService.AccessResult> oldRequest = pool.submit(() -> boundAccess.enter(request, page));
+      assertTrue(checkingOld.await(5, TimeUnit.SECONDS));
+      // 另一个标签页完成新账号登录：平台用户、本地账号、令牌一起换成 user-2 / 208
+      TokenData second = token("access-2", "refresh-2");
+      second.setPageCode(null);
+      second.setOpenid("user-2");
+      tokens.put(session, "__SSO_ONLY__", new StoredToken(second, System.currentTimeMillis() / 1000L));
+      signIn(session, "user-2");
+      session.setAttribute(LOCAL_USER_ID_ATTRIBUTE, "208");
+      allowCheckFinish.countDown();
+
+      PageAccessService.AccessResult decision = oldRequest.get(5, TimeUnit.SECONDS);
+      assertFalse(decision.isAllowed());
+    } finally {
+      pool.shutdownNow();
+    }
+    assertEquals("user-2", boundAccess.currentUser(session).getId());
+    assertEquals("208", boundAccess.currentLocalUserId(session));
+    assertEquals("access-2", tokens.get(session, "__SSO_ONLY__").getAccessToken());
+    verify(gateway, never()).refresh(anyString());
+  }
+
+  /**
+   * 刷新成功、释放刷新锁之后，用户刚好退出了当前页面：令牌已被删除，
+   * 即使平台用户身份还在，这个请求也不能再放行。
+   */
+  @Test
+  void pageLogoutAfterSuccessfulRefreshStopsRequest() {
+    PageTokenStore spyTokens = spy(new PageTokenStore());
+    PageAccessService service = new PageAccessService(config, gateway, states, spyTokens,
+        new SessionLocks(), localUserId -> "108".equals(localUserId));
+    MockHttpSession session = new MockHttpSession();
+    MockHttpServletRequest request = new MockHttpServletRequest();
+    request.setSession(session);
+    spyTokens.put(session, page.getCode(),
+        new StoredToken(token("old", "refresh-old"), System.currentTimeMillis() / 1000L));
+    signIn(session, "user-1");
+    when(gateway.checkAccessToken("old", page.getCode())).thenReturn(new ActiveTokenData());
+    when(gateway.refresh("refresh-old")).thenReturn(token("new", "refresh-new"));
+    when(gateway.checkAccessToken("new", page.getCode())).thenReturn(active("user-1"));
+    when(gateway.authorizeUrl(anyString(), eq(page.getCode())))
+        .thenReturn("http://sso.example.test/authorize");
+    // 刷新把新令牌写回会话后，模拟并发执行的“退出当前页面”把令牌删除（平台用户身份保留）
+    doAnswer(invocation -> {
+      invocation.callRealMethod();
+      spyTokens.remove(session, page.getCode());
+      return null;
+    }).when(spyTokens).put(eq(session), eq(page.getCode()), any(StoredToken.class));
+
+    PageAccessService.AccessResult decision = service.enter(request, page);
+
+    assertFalse(decision.isAllowed());
+    assertEquals(URI.create("http://sso.example.test/authorize"), decision.getRedirect());
+    assertNull(spyTokens.get(session, page.getCode()));
+    assertEquals("user-1", service.currentUser(session).getId());
+    verify(gateway, times(1)).refresh("refresh-old");
+  }
+
+  /** 校验期间页面被退出：令牌已删除，原请求即使拿到有效校验结果也不能再放行。 */
+  @Test
+  void pageLogoutDuringInFlightCheckStopsRequest() throws Exception {
+    MockHttpSession session = new MockHttpSession();
+    MockHttpServletRequest request = new MockHttpServletRequest();
+    request.setSession(session);
+    StoredToken first = new StoredToken(token("access-1", "refresh-1"), System.currentTimeMillis() / 1000L);
+    tokens.put(session, page.getCode(), first);
+    signIn(session, "user-1");
+
+    CountDownLatch checkStarted = new CountDownLatch(1);
+    CountDownLatch allowCheckFinish = new CountDownLatch(1);
+    when(gateway.checkAccessToken("access-1", page.getCode())).thenAnswer(invocation -> {
+      checkStarted.countDown();
+      allowCheckFinish.await(5, TimeUnit.SECONDS);
+      return active("user-1");
+    });
+    when(gateway.logout("access-1")).thenReturn(true);
+    when(gateway.authorizeUrl(anyString(), eq(page.getCode())))
+        .thenReturn("http://sso.example.test/authorize");
+
+    ExecutorService pool = Executors.newSingleThreadExecutor();
+    try {
+      Future<PageAccessService.AccessResult> inFlight = pool.submit(() -> access.enter(request, page));
+      assertTrue(checkStarted.await(5, TimeUnit.SECONDS));
+      assertTrue(access.logoutPage(session, page.getCode()));
+      allowCheckFinish.countDown();
+
+      PageAccessService.AccessResult decision = inFlight.get(5, TimeUnit.SECONDS);
+      assertFalse(decision.isAllowed());
+      assertEquals(URI.create("http://sso.example.test/authorize"), decision.getRedirect());
+    } finally {
+      pool.shutdownNow();
+    }
+    verify(gateway, never()).refresh(anyString());
+    verify(gateway).logout("access-1");
+  }
+
+  /** 绑定模式下请求期间本地账号被换绑：原请求终止，不沿用旧本地身份继续执行。 */
+  @Test
+  void requestInFlightStopsWhenBoundLocalAccountChanges() throws Exception {
+    when(config.isPageControlled()).thenReturn(false);
+    when(config.isExternalAccountRequired()).thenReturn(true);
+    when(config.tokenKey(anyString())).thenReturn("__SSO_ONLY__");
+    MockHttpSession session = new MockHttpSession();
+    MockHttpServletRequest request = new MockHttpServletRequest();
+    request.setSession(session);
+    TokenData issued = token("access-1", "refresh-1");
+    issued.setPageCode(null);
+    tokens.put(session, "__SSO_ONLY__", new StoredToken(issued, System.currentTimeMillis() / 1000L));
+    signIn(session, "user-1");
+    session.setAttribute(LOCAL_USER_ID_ATTRIBUTE, "108");
+    ActiveTokenData checked = active("user-1");
+    checked.setPageCode(null);
+
+    CountDownLatch checkStarted = new CountDownLatch(1);
+    CountDownLatch allowCheckFinish = new CountDownLatch(1);
+    when(gateway.checkAccessToken("access-1", page.getCode())).thenAnswer(invocation -> {
+      checkStarted.countDown();
+      allowCheckFinish.await(5, TimeUnit.SECONDS);
+      return checked;
+    });
+    when(gateway.authorizeUrl(anyString(), eq(page.getCode())))
+        .thenReturn("http://sso.example.test/authorize");
+
+    ExecutorService pool = Executors.newSingleThreadExecutor();
+    try {
+      Future<PageAccessService.AccessResult> inFlight = pool.submit(() -> access.enter(request, page));
+      assertTrue(checkStarted.await(5, TimeUnit.SECONDS));
+      // 平台把同一个用户改绑到另一个本地账号：令牌与本地编号一起更新
+      TokenData rebound = token("access-2", "refresh-2");
+      rebound.setPageCode(null);
+      tokens.put(session, "__SSO_ONLY__", new StoredToken(rebound, System.currentTimeMillis() / 1000L));
+      session.setAttribute(LOCAL_USER_ID_ATTRIBUTE, "107");
+      allowCheckFinish.countDown();
+
+      PageAccessService.AccessResult decision = inFlight.get(5, TimeUnit.SECONDS);
+      assertFalse(decision.isAllowed());
+      assertEquals(URI.create("http://sso.example.test/authorize"), decision.getRedirect());
+    } finally {
+      pool.shutdownNow();
+    }
+    verify(gateway, never()).refresh(anyString());
+  }
+
+  /** 读令牌后、创建登录事务前会话被并发退出销毁：换新会话重试，不抛 500。 */
+  @Test
+  void sessionInvalidatedBeforeLoginTransactionFallsBackToFreshSession() {
+    MockHttpSession session = new MockHttpSession() {
+      @Override
+      public Object getAttribute(String name) {
+        if (name.startsWith(LoginStateStore.class.getName())) {
+          invalidate();
+          throw new IllegalStateException("session invalidated");
+        }
+        return super.getAttribute(name);
+      }
+    };
+    MockHttpServletRequest request = new MockHttpServletRequest();
+    request.setSession(session);
+    when(gateway.authorizeUrl(anyString(), eq(page.getCode())))
+        .thenReturn("http://sso.example.test/authorize");
+
+    PageAccessService.AccessResult decision = access.enter(request, page);
+
+    assertFalse(decision.isAllowed());
+    assertEquals(URI.create("http://sso.example.test/authorize"), decision.getRedirect());
+    HttpSession fresh = request.getSession(false);
+    assertNotNull(fresh);
+    assertNotSame(session, fresh);
+    ArgumentCaptor<String> state = ArgumentCaptor.forClass(String.class);
+    verify(gateway).authorizeUrl(state.capture(), eq(page.getCode()));
+    assertNotNull(states.consume(fresh, state.getValue()));
+  }
+
+  /** 并发换账号的中间态：旧令牌即使仍被 SSO 认为有效，也不能配上新会话用户放行。 */
+  @Test
+  void staleTokenForAnotherUserIsRejectedAndCleared() {
+    MockHttpServletRequest request = new MockHttpServletRequest();
+    MockHttpSession session = (MockHttpSession) request.getSession();
+    tokens.put(session, page.getCode(), new StoredToken(token("old", "refresh-old"), System.currentTimeMillis() / 1000L));
+    signIn(session, "user-2");                      // 会话已切换到 user-2，令牌仍属于 user-1
+    when(gateway.checkAccessToken("old", page.getCode())).thenReturn(active("user-1"));
+    when(gateway.authorizeUrl(anyString(), eq(page.getCode())))
+        .thenReturn("http://sso.example.test/authorize");
+
+    PageAccessService.AccessResult decision = access.enter(request, page);
+
+    assertFalse(decision.isAllowed());
+    assertEquals(URI.create("http://sso.example.test/authorize"), decision.getRedirect());
+    assertNull(tokens.get(session, page.getCode()));
+    verify(gateway, never()).refresh(anyString());
+  }
+
+  /** 与并发退出交错的请求：会话已被销毁时不能抛 500，应按未登录重新发起授权。 */
+  @Test
+  void enterAfterSessionInvalidatedStartsFreshAuthorization() {
+    MockHttpSession session = new MockHttpSession();
+    tokens.put(session, page.getCode(), new StoredToken(token("old", "refresh-old"), System.currentTimeMillis() / 1000L));
+    signIn(session, "user-1");
+    session.invalidate();
+    MockHttpServletRequest request = new MockHttpServletRequest();
+    request.setSession(session);
+    when(gateway.authorizeUrl(anyString(), eq(page.getCode())))
+        .thenReturn("http://sso.example.test/authorize");
+
+    PageAccessService.AccessResult decision = access.enter(request, page);
+
+    assertFalse(decision.isAllowed());
+    assertEquals(URI.create("http://sso.example.test/authorize"), decision.getRedirect());
+    verify(gateway, never()).checkAccessToken(anyString(), anyString());
   }
 
   @Test
@@ -156,6 +556,36 @@ class PageAccessServiceTest {
         () -> access.completeCallback(request, "empty-token-code", state, null));
 
     assertEquals(HttpStatus.BAD_GATEWAY, error.getStatus());
+  }
+
+  /** 回调读取 state 时恰逢并发退出销毁会话：应按登录事务失效返回 400，而不是 500。 */
+  @Test
+  void callbackWhenSessionInvalidatedDuringStateConsumeReturnsBadRequest() {
+    MockHttpSession invalidatedDuringRead = new MockHttpSession() {
+      @Override
+      public Object getAttribute(String name) {
+        throw new IllegalStateException("session invalidated");
+      }
+    };
+    MockHttpServletRequest request = new MockHttpServletRequest();
+    request.setSession(invalidatedDuringRead);
+
+    ResponseStatusException error = assertThrows(ResponseStatusException.class,
+        () -> access.completeCallback(request, "code-1", "state-1", null));
+
+    assertEquals(HttpStatus.BAD_REQUEST, error.getStatus());
+    verify(gateway, never()).exchangeCode(anyString());
+  }
+
+  /** 页面退出与首页计数遇到已被并发销毁的会话：返回 false / 0，不抛异常。 */
+  @Test
+  void invalidatedSessionTreatedAsLoggedOut() {
+    MockHttpSession session = new MockHttpSession();
+    session.invalidate();
+
+    assertFalse(access.logoutPage(session, page.getCode()));
+    assertEquals(Integer.valueOf(0), access.countValidAccessTokens(session));
+    verify(gateway, never()).logout(anyString());
   }
 
   /** 同一 B 会话换账号后，不能同时保留上一个账号的页面 Token。 */
@@ -211,6 +641,7 @@ class PageAccessServiceTest {
     TokenData shared = token("shared-access", "shared-refresh");
     shared.setPageCode(null);
     tokens.put(request.getSession(), "__SSO_ONLY__", new StoredToken(shared, System.currentTimeMillis() / 1000L));
+    signIn(request.getSession(), "user-1");
     ActiveTokenData checked = active("user-1");
     checked.setPageCode(null);
     when(gateway.checkAccessToken(eq("shared-access"), anyString())).thenReturn(checked);
@@ -241,12 +672,36 @@ class PageAccessServiceTest {
     verify(gateway, times(1)).logout("same-access");
   }
 
+  /** 退出必须在锁内先清空本地令牌并销毁会话，再做远端注销；否则远端调用期间仍可能用旧令牌放行。 */
+  @Test
+  void systemLogoutClearsLocalTokensBeforeRemoteRevocation() {
+    PageTokenStore spyTokens = spy(new PageTokenStore());
+    PageAccessService service = new PageAccessService(config, gateway, states, spyTokens,
+        new SessionLocks(), localUserId -> "108".equals(localUserId));
+    MockHttpSession session = new MockHttpSession();
+    spyTokens.put(session, page.getCode(), new StoredToken(token("access-1", "refresh-1"), System.currentTimeMillis() / 1000L));
+    when(gateway.logout("access-1")).thenAnswer(invocation -> {
+      assertTrue(session.isInvalid());              // 远端注销开始时本地会话与令牌已经清掉
+      return true;
+    });
+
+    PageAccessService.LogoutSummary summary = service.logoutSystem(session);
+
+    assertEquals(1, summary.getAttempted());
+    assertEquals(1, summary.getConfirmed());
+    InOrder order = inOrder(spyTokens, gateway);
+    order.verify(spyTokens).clear(session);
+    order.verify(gateway).logout("access-1");
+    assertTrue(session.isInvalid());
+  }
+
   /** 刷新请求超时后，不确定远端是否已消费旧值；下一次必须重新授权。 */
   @Test
   void refreshTimeoutClearsLocalTokenAndDoesNotReplayOldRefreshToken() {
     MockHttpServletRequest request = new MockHttpServletRequest();
     StoredToken old = new StoredToken(token("old", "refresh-old"), System.currentTimeMillis() / 1000L);
     tokens.put(request.getSession(), page.getCode(), old);
+    signIn(request.getSession(), "user-1");
     when(gateway.checkAccessToken("old", page.getCode())).thenReturn(new ActiveTokenData());
     when(gateway.refresh("refresh-old")).thenThrow(new SsoClientException("refresh timeout", true));
     when(gateway.authorizeUrl(anyString(), eq(page.getCode())))
@@ -271,6 +726,7 @@ class PageAccessServiceTest {
     MockHttpServletRequest request = new MockHttpServletRequest();
     StoredToken old = new StoredToken(token("old", "refresh-old"), System.currentTimeMillis() / 1000L);
     tokens.put(request.getSession(), page.getCode(), old);
+    signIn(request.getSession(), "user-1");
     when(gateway.checkAccessToken("old", page.getCode())).thenReturn(new ActiveTokenData());
     when(gateway.refresh("refresh-old")).thenReturn(token("new", "refresh-new"));
     when(gateway.checkAccessToken("new", page.getCode()))
@@ -298,6 +754,7 @@ class PageAccessServiceTest {
     MockHttpServletRequest request = new MockHttpServletRequest();
     StoredToken old = new StoredToken(token("old", "refresh-old"), System.currentTimeMillis() / 1000L);
     tokens.put(request.getSession(), page.getCode(), old);
+    signIn(request.getSession(), "user-1");
     TokenData malformed = token("new", "refresh-new");
     malformed.setClientId("wrong-client");
     when(gateway.checkAccessToken("old", page.getCode())).thenReturn(new ActiveTokenData());
@@ -378,6 +835,11 @@ class PageAccessServiceTest {
     assertNull(access.currentLocalUserId(request.getSession()));
     assertNull(access.currentUser(request.getSession()));
     assertEquals(0, tokens.size(request.getSession()));
+  }
+
+  /** 模拟无锁快路径所需的会话用户属性：真实流程由回调写入，测试里直接植入令牌时需一并设置。 */
+  private void signIn(HttpSession session, String userId) {
+    session.setAttribute(USER_ATTRIBUTE, enabledUser(userId));
   }
 
   private String prepareBoundCallback(MockHttpServletRequest request, String localUserId) {

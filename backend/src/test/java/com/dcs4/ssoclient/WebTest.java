@@ -12,7 +12,18 @@ import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMock
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.test.web.servlet.MockMvc;
 
-@SpringBootTest
+/**
+ * 测试自带一份模拟配置，不依赖仓库根目录的 .env：
+ * 外部人员下载代码后直接 mvn test 即可运行，不需要先准备真实客户端密钥。
+ */
+@SpringBootTest(properties = {
+    "sso.base-url=http://127.0.0.1:19089/oauth2Server/oauth2",
+    "sso.client-id=test-client",
+    "sso.client-secret=test-secret",
+    "sso.callback-url=http://127.0.0.1:18085/api/auth/callback",
+    "sso.auth-mode=SSO_ONLY",
+    "sso.require-external-account=false"
+})
 @AutoConfigureMockMvc
 class WebTest {
   @Autowired MockMvc mvc;

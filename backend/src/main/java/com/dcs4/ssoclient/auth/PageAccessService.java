@@ -15,6 +15,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.ReentrantLock;
 import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpSession;
 import org.slf4j.Logger;
@@ -35,15 +36,17 @@ public class PageAccessService {
   private final SsoGateway sso;
   private final LoginStateStore states;
   private final PageTokenStore tokens;
+  private final SessionLocks sessionLocks;
   private final LocalAccountDirectory localAccounts;
 
   public PageAccessService(
       SsoConfig config, SsoGateway sso, LoginStateStore states, PageTokenStore tokens,
-      LocalAccountDirectory localAccounts) {
+      SessionLocks sessionLocks, LocalAccountDirectory localAccounts) {
     this.config = config;
     this.sso = sso;
     this.states = states;
     this.tokens = tokens;
+    this.sessionLocks = sessionLocks;
     this.localAccounts = localAccounts;
   }
 
@@ -54,40 +57,204 @@ public class PageAccessService {
     String tokenKey = config.tokenKey(page.getCode());
     log.debug("[PageAccessService] 检查页面授权: pageCode={}, path={}",
         page.getCode(), page.getPath());
-    // Demo 只在单 JVM HttpSession 上串行刷新；多实例需把锁/Token 存储替换为共享实现。
-    synchronized (session) {
-      StoredToken current = tokens.get(session, tokenKey);
+    try {
+      // 0. 读取本次请求开始时的令牌、平台用户与本地账号，作为后续核对用的起点快照。
+      SessionSnapshot snapshot = snapshot(session, tokenKey);
+      StoredToken current = snapshot.token;
       if (current != null) {
-        verifyLocalAccount(session, currentLocalUserId(session));
-        log.info("[PageAccessService] 发现本地缓存 Token，执行 checkAccessToken 校验: pageCode={}", page.getCode());
-        // 2. 已有 Token 也要向 SSO 实时校验，通过后才返回页面。
-        ActiveTokenData checked = checkOrFailClosed(current.getAccessToken(), page.getCode());
-        if (matches(checked, current, page.getCode())) {
-          UserInfo user = currentUser(session);
-          String userName = "已认证";
-          if (user != null) {
-            userName = user.getName();
+        // 必绑模式先校验本地账号（可能查库或远程，放在锁外）。
+        // 校验失败时只清理“本次检查的那个身份仍在线”的会话，避免误清请求期间刚登录的新账号。
+        if (config.isExternalAccountRequired()
+            && !isEnabledLocalAccount(snapshot.localUserId)) {
+          if (clearIfStillCurrent(session, tokenKey, snapshot)) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "本地账号未开通或已停用");
           }
-          log.info("[PageAccessService] Token 仍然有效，允许访问: pageCode={}, user={}",
-              page.getCode(), userName);
-          return AccessResult.allowed(currentUser(session));
-        }
+          log.info("[PageAccessService] 本地账号校验失败但会话已换成其他账号，只终止旧请求: pageCode={}",
+              page.getCode());
+        } else {
+          log.info("[PageAccessService] 发现本地缓存 Token，执行 checkAccessToken 校验: pageCode={}", page.getCode());
+          // 2. 快路径：实时校验不加会话锁，同一会话的并发请求可以同时向 SSO 校验。
+          //    远程校验返回后、放行前，短暂拿锁核对“令牌与身份仍是本次校验的那一份”，
+          //    避免校验期间发生的页面退出、刷新或换账号被这一请求忽略。
+          ActiveTokenData checked = checkOrFailClosed(current.getAccessToken(), page.getCode());
+          if (matches(checked, current, page.getCode())
+              && userMatchesToken(snapshot.user, current)
+              && stillCurrent(session, tokenKey, current, snapshot.user, snapshot.localUserId)) {
+            log.info("[PageAccessService] Token 仍然有效，允许访问: pageCode={}, user={}",
+                page.getCode(), snapshot.user.getName());
+            return AccessResult.allowed(snapshot.user);
+          }
 
-        log.warn("[PageAccessService] Token 已失效或页面受控校验不匹配，尝试使用 RefreshToken 刷新: pageCode={}", page.getCode());
-        // 3. 校验未通过时，在同一个会话锁内尝试一次刷新。
-        StoredToken refreshed = tryRefresh(session, tokenKey, current, page.getCode());
-        if (refreshed != null) {
-          log.info("[PageAccessService] RefreshToken 刷新成功，允许访问: pageCode={}", page.getCode());
-          return AccessResult.allowed(currentUser(session));
+          log.warn("[PageAccessService] Token 已失效、页面绑定不符或会话身份已变化，尝试按会话串行处理: pageCode={}",
+              page.getCode());
+          // 3. 慢路径：只有需要刷新（或并发换号/退出导致身份尚未收敛）时才按会话串行，
+          //    保证一次性 RefreshToken 只被消费一次，且不会把旧令牌配上新用户放行。
+          StoredToken refreshed = refreshSingleFlight(
+              session, tokenKey, current, page.getCode(), snapshot.user, snapshot.localUserId);
+          // 刷新成功也要做同样的放行前复核：刷新释放锁之后，用户仍可能刚好退出了当前页面
+          //（页面受控下平台用户身份还在，只靠用户比对发现不了），或换了账号。
+          if (refreshed != null
+              && stillCurrent(session, tokenKey, refreshed, snapshot.user, snapshot.localUserId)) {
+            log.info("[PageAccessService] RefreshToken 刷新成功，允许访问: pageCode={}", page.getCode());
+            return AccessResult.allowed(snapshot.user);
+          }
         }
       }
+    } catch (IllegalStateException invalidated) {
+      // 【并发退出】会话在本次请求期间被另一个线程销毁：按未登录处理，重建会话后重新发起授权。
+      log.info("[PageAccessService] 会话在授权检查期间被销毁，重新发起授权: pageCode={}", page.getCode());
+      session = request.getSession(true);
+    }
 
-      // 4. 没有可用 Token：保存本次目标，生成授权地址让浏览器跳转。
-      String state = states.begin(session, page.getCode(), page.getPath());
-      String authUrl = sso.authorizeUrl(state, page.getCode());
-      // 只记页面编码和时间；不要记录 state、code、授权 URL（其中包含一次性参数）。
-      log.info("[SSO-Timing] 开始浏览器授权往返: pageCode={}", page.getCode());
-      return AccessResult.redirect(URI.create(authUrl));
+    // 4. 没有可用 Token：保存本次目标，生成授权地址让浏览器跳转。
+    String state = beginLogin(request, session, page);
+    String authUrl = sso.authorizeUrl(state, page.getCode());
+    // 只记页面编码和时间；不要记录 state、code、授权 URL（其中包含一次性参数）。
+    log.info("[SSO-Timing] 开始浏览器授权往返: pageCode={}", page.getCode());
+    return AccessResult.redirect(URI.create(authUrl));
+  }
+
+  /**
+   * 放行前的最后一次内存核对：远程校验期间可能发生页面退出、令牌刷新或切换账号。
+   * 只做内存判断、不调用 SSO，拿锁时间极短，不影响并发校验。
+   */
+  private boolean stillCurrent(
+      HttpSession session, String tokenKey, StoredToken validated,
+      UserInfo userAtStart, String localAtStart) {
+    ReentrantLock lock;
+    try {
+      lock = sessionLocks.getLock(session);
+    } catch (IllegalStateException invalidated) {
+      return false;
+    }
+    lock.lock();
+    try {
+      // 令牌必须还是刚才校验的那一份：被退出删除或被刷新/换号替换都不放行
+      if (tokens.get(session, tokenKey) != validated) {
+        return false;
+      }
+      UserInfo now = currentUser(session);
+      return userMatchesToken(now, validated)
+          && Objects.equals(userId(userAtStart), userId(now))
+          && Objects.equals(localAtStart, currentLocalUserId(session));
+    } catch (IllegalStateException invalidated) {
+      return false;
+    } finally {
+      lock.unlock();
+    }
+  }
+
+  /**
+   * 读取本次请求开始时的令牌、平台用户与本地账号。
+   * 这里不加锁：避免请求刚进来就排在正在刷新的会话锁后面；快照只作为请求起点的参考，
+   * 真正放行前由 {@link #stillCurrent} 在锁内复核这三项是否仍是同一份，
+   * 刷新路径也会在锁内核对持有人与本地账号是否发生变化。
+   */
+  private SessionSnapshot snapshot(HttpSession session, String tokenKey) {
+    return new SessionSnapshot(
+        tokens.get(session, tokenKey), currentUser(session), currentLocalUserId(session));
+  }
+
+  /**
+   * 清理失败的本地账号授权前，先确认会话仍是本次检查的那个身份：
+   * 检查期间用户可能已经用另一个本地账号重新登录，只拒绝旧请求，不能清掉新账号的登录。
+   * 返回 true 表示已清理；false 表示身份已变化、未做任何清理。
+   */
+  private boolean clearIfStillCurrent(HttpSession session, String tokenKey, SessionSnapshot checked) {
+    ReentrantLock lock = sessionLocks.getLock(session);
+    lock.lock();
+    try {
+      StoredToken latestToken = tokens.get(session, tokenKey);
+      UserInfo nowUser = currentUser(session);
+      boolean sameIdentity = Objects.equals(userId(checked.user), userId(nowUser))
+          && Objects.equals(checked.localUserId, currentLocalUserId(session))
+          && latestToken != null
+          && userMatchesToken(nowUser, latestToken);
+      if (!sameIdentity) {
+        return false;
+      }
+      tokens.clear(session);
+      clearLocalIdentity(session);
+      return true;
+    } finally {
+      lock.unlock();
+    }
+  }
+
+  private String userId(UserInfo user) {
+    return user == null ? null : user.getId();
+  }
+
+  /**
+   * 保存登录事务。会话可能在“读出令牌之后、写入事务之前”被并发退出销毁，
+   * 这里捕获后换一个新会话重试一次；仍失败说明会话无法建立，返回明确的 503。
+   */
+  private String beginLogin(HttpServletRequest request, HttpSession session, Page page) {
+    try {
+      return states.begin(session, page.getCode(), page.getPath());
+    } catch (IllegalStateException invalidated) {
+      log.info("[PageAccessService] 保存登录事务前会话已失效，换新会话重试: pageCode={}", page.getCode());
+      HttpSession fresh = request.getSession(true);
+      try {
+        return states.begin(fresh, page.getCode(), page.getPath());
+      } catch (IllegalStateException again) {
+        throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "登录会话已失效，请重新打开页面");
+      }
+    }
+  }
+
+  /** 会话里当前用户必须与令牌持有人（openid）一致，避免并发切换账号时把两者拼在一起放行。 */
+  private boolean userMatchesToken(UserInfo user, StoredToken token) {
+    return user != null && token != null && user.getId() != null
+        && user.getId().equals(token.getSubject());
+  }
+
+  /**
+   * 单飞刷新：同一会话内只允许一个线程真正调用 /token 刷新。
+   *
+   * <p>拿到会话锁后先重读令牌：
+   * 1. 令牌已被清空（退出、换用户或前一个刷新失败）→ 返回 null 重新授权；
+   * 2. 令牌对象已被其他线程替换 → 先看持有人是否变了：
+   *    2a. 换了账号或换了本地账号 → 这是“请求执行期间换了人”，直接返回 null 终止原请求，
+   *        不清除新账号刚建立的授权；原请求若要继续，由调用方重新发起授权；
+   *    2b. 同一账号已刷新成功 → 校验新令牌，通过就直接复用，不再消费一次性的 refresh_token；
+   * 3. 会话当前用户与令牌持有人（openid）不一致 → 清掉旧令牌并返回 null；
+   * 4. 只有确认仍需刷新时，才由当前线程在锁内调用一次 tryRefresh（含刷新与新令牌校验的 HTTP 调用）。
+   *
+   * <p>锁保存在会话属性里（SessionLocks），changeSessionId() 之后仍是同一把；
+   * 多实例部署时这把进程内锁要换成分布式锁或共享会话存储。
+   */
+  private StoredToken refreshSingleFlight(
+      HttpSession session, String tokenKey, StoredToken stale, String pageCode,
+      UserInfo userAtStart, String localAtStart) {
+    ReentrantLock lock = sessionLocks.getLock(session);
+    lock.lock();
+    try {
+      StoredToken latest = tokens.get(session, tokenKey);
+      if (latest == null) {
+        // 等待期间已被退出、换用户或前一个刷新失败清空：交给调用方重新发起授权
+        return null;
+      }
+      if (latest != stale) {
+        // 引用不同说明别的线程已经整体替换过令牌：同账号刷新，还是换了人？
+        if (!Objects.equals(stale.getSubject(), latest.getSubject())
+            || !Objects.equals(localAtStart, currentLocalUserId(session))) {
+          // 请求期间发生账号切换或换绑：终止原请求，不能把新账号的授权交给它继续执行
+          return null;
+        }
+        ActiveTokenData checked = checkOrFailClosed(latest.getAccessToken(), pageCode);
+        if (matches(checked, latest, pageCode) && userMatchesToken(currentUser(session), latest)) {
+          return latest;
+        }
+      }
+      if (!userMatchesToken(currentUser(session), latest)) {
+        // 会话当前用户与令牌持有人不一致：清掉旧令牌，按未登录重新授权
+        removeAuthorization(session, tokenKey);
+        return null;
+      }
+      return tryRefresh(session, tokenKey, latest, pageCode);
+    } finally {
+      lock.unlock();
     }
   }
 
@@ -102,7 +269,14 @@ public class PageAccessService {
     log.debug("[PageAccessService] 收到 SSO 回调: hasCode={}, hasState={}, error={}, sessionExists={}",
         StringUtils.hasText(code), StringUtils.hasText(state), protocolError, session != null);
     // 1. 先消费一次性 state，找回服务端保存的页面目标。
-    LoginTransaction transaction = states.consume(session, state);
+    //    读 state 也会访问 session：若此刻被并发退出销毁，按"登录事务失效"返回 400，不抛 500。
+    LoginTransaction transaction;
+    try {
+      transaction = states.consume(session, state);
+    } catch (IllegalStateException invalidated) {
+      log.warn("[PageAccessService] 回调读取登录事务时会话已失效");
+      throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "登录会话已失效，请从业务入口重试");
+    }
     if (transaction == null) {
       log.warn("[PageAccessService] 登录事务不存在、过期或已使用; 请核对浏览器访问与回调的 Host");
       throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "登录事务不存在、过期或已使用");
@@ -157,20 +331,36 @@ public class PageAccessService {
       log.info("[PageAccessService] 成功识别登录用户: name={}, userCode={}, companyCode={}",
           user.getName(), user.getUserCode(), user.getCompanyCode());
 
-      synchronized (session) {
-        // 6. 平台身份核验通过后，再按平台提供的编号确认本地账号。
-        String localUserId = verifyLocalAccount(session, user.getExternalUserId());
+      // 6. 平台身份核验通过后，再按平台提供的编号确认本地账号。
+      //    查本地账号可能访问数据库，放在会话锁外；失败也不清空会话里已有的其他账号身份。
+      String localUserId = null;
+      if (config.isExternalAccountRequired()) {
+        localUserId = user.getExternalUserId();
+        if (!isEnabledLocalAccount(localUserId)) {
+          log.warn("[PageAccessService] 本地账号未开通或已停用: localUserId={}", localUserId);
+          throw new ResponseStatusException(HttpStatus.FORBIDDEN, "本地账号未开通或已停用");
+        }
+      }
+
+      // 7. 会话写入是临界区：与并发的页面校验、刷新、退出互斥。
+      //    锁保存在会话属性里，changeSessionId() 之后仍是同一把锁。
+      ReentrantLock lock = sessionLocks.getLock(session);
+      lock.lock();
+      try {
         UserInfo previousUser = currentUser(session);
         if (previousUser != null && (!user.getId().equals(previousUser.getId())
             || !Objects.equals(localUserId, currentLocalUserId(session)))) {
           tokens.clear(session);
         }
 
-        // 7. 更新会话标识，将平台身份、本地账号与本次授权一起保存到后端。
+        // 更新会话标识，将平台身份、本地账号与本次授权一起保存到后端。
+        // 先写用户身份再放令牌：无锁快路径即使读到刚写入的新令牌，也不会配上旧用户。
         request.changeSessionId();
-        tokens.put(session, config.tokenKey(transaction.getPageCode()), stored);
         session.setAttribute(USER_ATTRIBUTE, user);
         session.setAttribute(LOCAL_USER_ID_ATTRIBUTE, localUserId);
+        tokens.put(session, config.tokenKey(transaction.getPageCode()), stored);
+      } finally {
+        lock.unlock();
       }
       log.info("[SSO-Timing] 固定回调完成: pageCode={}, browserRoundTripMs={}, callbackProcessingMs={}",
           transaction.getPageCode(), browserRoundTripMs(transaction),
@@ -184,6 +374,10 @@ public class PageAccessService {
         status = HttpStatus.SERVICE_UNAVAILABLE;
       }
       throw new ResponseStatusException(status, e.getMessage());
+    } catch (IllegalStateException invalidated) {
+      // 回调处理期间会话被并发退出销毁：不建立半成品会话，要求从业务入口重新发起登录。
+      log.warn("[PageAccessService] 回调处理期间会话已失效: pageCode={}", transaction.getPageCode());
+      throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "登录会话已失效，请从业务入口重试");
     }
   }
 
@@ -203,16 +397,8 @@ public class PageAccessService {
   }
 
   /** 必绑模式下，只有平台指定的本地账号存在并启用时，才能继续使用本地会话。 */
-  private String verifyLocalAccount(HttpSession session, String localUserId) {
-    if (!config.isExternalAccountRequired()) {
-      return null;
-    }
-    if (!StringUtils.hasText(localUserId) || !localAccounts.isEnabled(localUserId)) {
-      tokens.clear(session);
-      clearLocalIdentity(session);
-      throw new ResponseStatusException(HttpStatus.FORBIDDEN, "本地账号未开通或已停用");
-    }
-    return localUserId;
+  private boolean isEnabledLocalAccount(String localUserId) {
+    return StringUtils.hasText(localUserId) && localAccounts.isEnabled(localUserId);
   }
 
   private StoredToken removeAuthorization(HttpSession session, String tokenKey) {
@@ -243,6 +429,9 @@ public class PageAccessService {
           validCount++;
         }
       }
+    } catch (IllegalStateException invalidated) {
+      // 与会话销毁交错（用户正在退出）：按 0 个有效令牌展示
+      return 0;
     } catch (SsoClientException error) {
       log.warn("[PageAccessService] 首页授权状态校验未完成: {}", error.getMessage());
       return null;
@@ -255,10 +444,22 @@ public class PageAccessService {
     if (session == null) {
       return false;
     }
-    // 1. 先移除本地授权，随后才能尝试远端注销。
+    // 1. 先移除本地授权，随后才能尝试远端注销；移除动作与会话锁互斥。
     StoredToken token;
-    synchronized (session) {
+    ReentrantLock lock;
+    try {
+      lock = sessionLocks.getLock(session);
+    } catch (IllegalStateException invalidated) {
+      return false;
+    }
+    lock.lock();
+    try {
       token = removeAuthorization(session, config.tokenKey(pageCode));
+    } catch (IllegalStateException invalidated) {
+      // 会话已被并发退出销毁：没有可移除的本地授权
+      return false;
+    } finally {
+      lock.unlock();
     }
     if (token == null) {
       return false;
@@ -282,8 +483,28 @@ public class PageAccessService {
       return new LogoutSummary(0, 0);
     }
 
-    // 1. 取得本地 Token 快照；同一个 AccessToken 只注销一次。
-    List<StoredToken> values = tokens.snapshot(session);
+    // 1. 锁内完成“快照 + 清空令牌 + 销毁会话”：期间并发的刷新、回调写入、退出都要排队，
+    //    不会在快照之后又写回一个没人撤销的新令牌，也不会在远端注销期间继续用旧令牌放行。
+    List<StoredToken> values;
+    ReentrantLock lock;
+    try {
+      lock = sessionLocks.getLock(session);
+    } catch (IllegalStateException invalidated) {
+      return new LogoutSummary(0, 0);
+    }
+    lock.lock();
+    try {
+      values = tokens.snapshot(session);
+      tokens.clear(session);
+      session.invalidate();
+    } catch (IllegalStateException invalidated) {
+      // 另一个并发退出已经销毁了会话
+      return new LogoutSummary(0, 0);
+    } finally {
+      lock.unlock();
+    }
+
+    // 2. 远端注销是网络调用，不持锁；同一个 accessToken 只撤销一次。
     Set<String> accessTokens = new HashSet<String>();
     int confirmed = 0;
     for (StoredToken value : values) {
@@ -296,7 +517,6 @@ public class PageAccessService {
       }
       accessTokens.add(accessToken);
 
-      // 2. 逐个请求远端注销，记录得到确认的数量。
       try {
         if (sso.logout(accessToken)) {
           confirmed++;
@@ -305,11 +525,7 @@ public class PageAccessService {
         // 一个 Token 注销失败，不影响其余 Token 和本地退出。
       }
     }
-
-    // 3. 无论远端确认了几个，都销毁本地会话并返回统计。
-    int attempted = accessTokens.size();
-    session.invalidate();
-    return new LogoutSummary(attempted, confirmed);
+    return new LogoutSummary(accessTokens.size(), confirmed);
   }
 
   /**
@@ -329,7 +545,10 @@ public class PageAccessService {
     return new GlobalLogoutResult(summary.getAttempted(), summary.getConfirmed(), logoutUrl);
   }
 
-  /** 同一会话锁内只用一次旧 RefreshToken，验证后成对替换新 Access/Refresh。 */
+  /**
+   * 刷新令牌：调用方 refreshSingleFlight 必须已持有当前会话的锁。
+   * 旧 RefreshToken 只能消费一次，验证新令牌后成对替换 Access/Refresh；任何失败都先清理本地令牌。
+   */
   private StoredToken tryRefresh(
       HttpSession session, String tokenKey, StoredToken current, String pageCode) {
     // 1. 没有可用的 RefreshToken 时，清理该组本地 Token。
@@ -368,6 +587,21 @@ public class PageAccessService {
     }
   }
 
+  /**
+   * 实时校验，失败关闭：SSO 不可达时直接报错，不能按"令牌失效"重新授权或放行。
+   *
+   * <p>并发说明：本方法在快路径上不加会话锁，同一会话的多个请求可并行校验；
+   * 只有校验失败进入 {@link #refreshSingleFlight} 时才按会话串行，保证一次性 RefreshToken 不被并发重放。
+   *
+   * <p>【可选优化 TODO】当前每次页面请求都实时调用 checkAccessToken，撤销/停用/全局退出立即生效，
+   * 代价是每个接口各调一次会放大 SSO 压力。若后续确需引入短缓存（建议 5~30 秒），必须同时满足：
+   * 1. 只缓存正向结果（active=true 且 client_id、page_code、uid 全部匹配），键包含 accessToken（或 token 摘要）；
+   * 2. 不缓存通信异常：SSO 不可达仍按失败关闭返回 502/503，禁止用旧的成功结果兜底放行；
+   * 3. 令牌刷新、换用户、退出、本地令牌被移除时主动清除对应缓存；
+   * 4. 与业务确认撤销延迟上限等于缓存 TTL，敏感写操作仍应强制实时校验；
+   * 5. 多实例部署需共享缓存或在入口统一校验，避免各实例 TTL 不一致。
+   * 在业务未确认可接受延迟前，默认保持这里的实时校验，不要直接加缓存。
+   */
   private ActiveTokenData checkOrFailClosed(String accessToken, String pageCode) {
     try {
       return sso.checkAccessToken(accessToken, pageCode);
@@ -437,6 +671,19 @@ public class PageAccessService {
 
   private long nowSeconds() {
     return System.currentTimeMillis() / 1000L;
+  }
+
+  /** 请求开始时在短锁内读到的会话身份快照。 */
+  private static final class SessionSnapshot {
+    final StoredToken token;
+    final UserInfo user;
+    final String localUserId;
+
+    SessionSnapshot(StoredToken token, UserInfo user, String localUserId) {
+      this.token = token;
+      this.user = user;
+      this.localUserId = localUserId;
+    }
   }
 
   public static final class AccessResult {

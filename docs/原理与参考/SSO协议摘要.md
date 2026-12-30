@@ -4,6 +4,14 @@
 
 客户端前端调用本地后端的接口见[示例前端调用参考](示例前端调用参考.md)。
 
+> 下面两节先把**凭证模型**和**完整流程**讲清（对应平台 `sac-module-sso` 与门户 `LoginController.attachSsoSession()` 的实际实现），再进入逐接口细节。
+
+---
+
+> **概念与原理单独成文**：`SSO_SID`、`access_token` / `refresh_token`、本地令牌、客户端会话 Cookie 的区别，以及从进入页面到退出的完整凭证流转，详见 [SSO 原理与凭证模型](SSO原理与凭证模型.md)。本文只列协议接口。
+>
+> 一句话速记：`SSO_SID` 是平台域名下的全局会话 Cookie（只有 SSO 能读，决定能否免密）；`access_token` / `refresh_token` 只存客户端后端；客户端会话 Cookie（示例 `B_DEMO_SESSION`）只是客户端会话句柄；`POST /logout` 退本系统，`GET /logout` 由浏览器带 `SSO_SID` 全局退出。
+
 ## 公共前缀
 
 ```text
