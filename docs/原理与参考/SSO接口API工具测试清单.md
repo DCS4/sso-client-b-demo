@@ -1,6 +1,6 @@
 # SSO 接口 API 工具测试清单（按平台实际登记值，Apifox / Postman / curl 可直接用）
 
-给接入方和调试人员用的“照着填就能发请求”的接口清单。所有地址、参数名、请求格式均对齐平台登记的客户端记录与客户端 `backend/src/main/java/com/dcs4/ssoclient/sso/SsoClient.java`、服务端 `sac-module-sso` 的实际实现。
+协议字段与判定规则见 [SSO 协议摘要](SSO协议摘要.md)。给接入方和调试人员用的“照着填就能发请求”的接口清单。所有地址、参数名、请求格式均对齐平台登记的客户端记录与客户端 `backend/src/main/java/com/dcs4/ssoclient/sso/SsoClient.java`、服务端 `sac-module-sso` 的实际实现。
 
 > **先看清 API 工具能测到哪一步**：SSO 是浏览器授权码流程，`GET /authorize` 和 `GET /logout` **必须由浏览器整页导航**（要写/清 `SSO_SID` Cookie、显示门户登录页），API 工具只能看到 302 响应头，无法代替人登录。推荐做法：**用浏览器打开 `/authorize` 完成登录、从回调 URL 拿到 `code`，再把这个 `code` 填进 Apifox 测其余 5 个后端接口**。
 
@@ -330,4 +330,4 @@ GET http://127.0.0.1:10088/common/sysSso/clientUserStatus?clientId=demo_client_b
 | HTTP 401 `Token无效或页面权限已失效` | 客户端凭据已通过，问题在 `tokenValue`：令牌过期/撤销、全局会话失效或页面权限变更 |
 | `POST /logout` 后 `clientUserStatus` 返回 `online=false, active_count=0` | **正常，说明撤销生效**：`POST /logout` 会 `revokeByAccessToken` 撤销该令牌族（普通 SSO 全系统只有 1 组），所以该客户端活跃数归零；“仅退本系统”的“仅”指不动门户 `SSO_SID`，不是保留令牌。核对方法：看 `POST /logout` 响应的 `result.revoked`——`true` 表示撤销的正是活跃令牌；`false` 表示这枚 `accessToken` 已失效（如被刷新轮换/已撤销），此时若查询原本就是 0，说明它并非当前活跃令牌（撤销前先查一次应为 1 才有对照）。撤令牌族不会清门户登录态（`families[].sid` 才是该会话的 `SSO_SID`，`POST /logout` 不碰它）。 |
 | `GET /logout` 400 | `post_logout_redirect_uri` 与 `sys_address` 不同源，或 `client_id` 不对 |
-| 连不上 / 5xx / 超时 | 浏览器与后端都要能按现场实际协议访问 `192.9.230.21:19089`（HTTP 或 HTTPS）；按 [SSO接入改造分步指南](SSO接入改造分步指南.md) 0.3.1 节核对两组地址：门户登录页与 SSO 同主机名，客户端入口、登记地址、回调一致（客户端可独立部署，不需要与 SSO 同主机） |
+| 连不上 / 5xx / 超时 | 浏览器与后端都要能按现场实际协议访问 `192.9.230.21:19089`（HTTP 或 HTTPS）；按 [SSO 接入改造分步指南](../外部系统接入/SSO接入改造分步指南.md) 0.3.1 节核对两组地址：门户登录页与 SSO 同主机名，客户端入口、登记地址、回调一致（客户端可独立部署，不需要与 SSO 同主机） |
